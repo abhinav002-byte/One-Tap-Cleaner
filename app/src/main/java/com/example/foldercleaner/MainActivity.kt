@@ -1,14 +1,17 @@
 package com.example.foldercleaner
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -43,6 +46,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,6 +77,7 @@ data class ExportResult(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestAllFoldersPermissionOnFirstLaunch()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(
@@ -80,6 +86,39 @@ class MainActivity : ComponentActivity() {
                 ) {
                     FolderCleanerScreen()
                 }
+            }
+        }
+    }
+
+    private fun requestAllFoldersPermissionOnFirstLaunch() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val isFirstLaunch = prefs.getBoolean(KEY_FIRST_LAUNCH_PERM_REQUESTED, true)
+        if (!isFirstLaunch) return
+
+        prefs.edit().putBoolean(KEY_FIRST_LAUNCH_PERM_REQUESTED, false).apply()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                try {
+                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                    startActivity(intent)
+                }
+            }
+        } else {
+            val permissions = arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
+            val missing = permissions.filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
             }
         }
     }
@@ -678,6 +717,7 @@ fun FolderItemCard(
 // --- Storage, Export, Import & File Helpers ---
 
 private const val PREFS_NAME = "folder_cleaner_prefs"
+private const val KEY_FIRST_LAUNCH_PERM_REQUESTED = "first_launch_all_files_permission_requested"
 private const val KEY_URIS = "saved_folder_uris"
 private const val KEY_CUSTOM_NAME_PREFIX = "custom_name_"
 private const val KEY_DISPLAY_PATH_PREFIX = "display_path_"
