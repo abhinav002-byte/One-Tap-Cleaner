@@ -1,6 +1,7 @@
 package com.example.foldercleaner
 
 import android.Manifest
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -23,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,29 +102,8 @@ class MainActivity : ComponentActivity() {
 
         prefs.edit().putBoolean(KEY_FIRST_LAUNCH_PERM_REQUESTED, false).apply()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                    startActivity(intent)
-                }
-            }
-        } else {
-            val permissions = arrayOf(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            )
-            val missing = permissions.filter {
-                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-            }
-            if (missing.isNotEmpty()) {
-                ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
-            }
+        if (!hasAllFilesAccess(this)) {
+            requestAllFilesAccess(this)
         }
     }
 }
@@ -128,7 +112,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FolderCleanerScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    var allFilesAccessGranted by remember { mutableStateOf(hasAllFilesAccess(context)) }
 
     var folders by remember { mutableStateOf<List<FolderInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
@@ -157,6 +143,22 @@ fun FolderCleanerScreen() {
 
     LaunchedEffect(Unit) {
         reloadAllFolders()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = hasAllFilesAccess(context)
+                if (nowGranted != allFilesAccessGranted) {
+                    allFilesAccessGranted = nowGranted
+                    reloadAllFolders()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -355,6 +357,52 @@ fun FolderCleanerScreen() {
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Folder Permissions",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (allFilesAccessGranted) {
+                            "All folders access is granted. Individual folder permissions are not needed."
+                        } else {
+                            "Grant access to all folders at once so you don't need to approve each folder individually."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (allFilesAccessGranted) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    Button(
+                        onClick = {
+                            showSettingsDialog = false
+                            requestAllFilesAccess(context)
+                        },
+                        enabled = !allFilesAccessGranted,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = if (allFilesAccessGranted) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Default.LockOpen
+                            },
+                            contentDescription = null
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (allFilesAccessGranted) {
+                                "All Folders Access Granted"
+                            } else {
+                                "Grant All Folders Access"
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
                     Text(
                         text = "Backup & Restore Folder Paths",
                         style = MaterialTheme.typography.titleSmall,
@@ -593,10 +641,16 @@ fun FolderCleanerScreen() {
                             isLoading = true
                             val deletedCount = withContext(Dispatchers.IO) {
                                 var count = 0
+                                val useDirectFile = hasAllFilesAccess(context)
                                 folders.filter { it.hasPermission }.forEach { folder ->
-                                    val root = DocumentFile.fromTreeUri(context, folder.uri)
-                                    if (root != null && root.exists()) {
-                                        count += deleteAllContents(root)
+                                    val localDir = if (useDirectFile) resolveLocalFile(folder.uri) else null
+                                    if (localDir != null && localDir.exists() && localDir.isDirectory) {
+                                        count += deleteAllContentsFile(localDir)
+                                    } else {
+                                        val root = DocumentFile.fromTreeUri(context, folder.uri)
+                                        if (root != null && root.exists()) {
+                                            count += deleteAllContents(root)
+                                        }
                                     }
                                 }
                                 count
@@ -872,9 +926,114 @@ private fun getReadablePath(uri: Uri): String {
     }
 }
 
+private fun hasAllFilesAccess(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+private fun requestAllFilesAccess(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            context.startActivity(intent)
+        }
+    } else if (context is Activity) {
+        val permissions = arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        )
+        val missing = permissions.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(context, missing.toTypedArray(), 1001)
+        }
+    }
+}
+
+private fun resolveLocalFile(uri: Uri): File? {
+    return try {
+        val docId = DocumentsContract.getTreeDocumentId(uri)
+        val parts = docId.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val volume = parts[0]
+        val relativePath = parts[1]
+        if (volume.equals("primary", ignoreCase = true)) {
+            val root = Environment.getExternalStorageDirectory()
+            if (relativePath.isBlank()) root else File(root, relativePath)
+        } else {
+            val root = File("/storage/$volume")
+            if (relativePath.isBlank()) root else File(root, relativePath)
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun deleteAllContentsFile(rootDir: File): Int {
+    var deletedFiles = 0
+    val items = rootDir.listFiles() ?: return 0
+    for (item in items) {
+        if (item.isDirectory) {
+            deletedFiles += deleteAllContentsFile(item)
+            item.delete()
+        } else if (item.isFile) {
+            if (item.delete()) {
+                deletedFiles++
+            }
+        }
+    }
+    return deletedFiles
+}
+
 private fun scanFolder(context: Context, uri: Uri): FolderInfo {
     val displayPath = loadSavedDisplayPath(context, uri)
     val customName = loadCustomFolderName(context, uri)
+
+    if (hasAllFilesAccess(context)) {
+        val localDir = resolveLocalFile(uri)
+        if (localDir != null && localDir.exists() && localDir.canRead()) {
+            var totalBytes = 0L
+            var fileCount = 0
+
+            fun traverseFile(dir: File) {
+                val children = dir.listFiles() ?: return
+                for (child in children) {
+                    if (child.isDirectory) {
+                        traverseFile(child)
+                    } else if (child.isFile) {
+                        totalBytes += child.length()
+                        fileCount++
+                    }
+                }
+            }
+
+            traverseFile(localDir)
+            return FolderInfo(
+                uri = uri,
+                displayPath = displayPath,
+                customName = customName,
+                sizeBytes = totalBytes,
+                fileCount = fileCount,
+                hasPermission = true
+            )
+        }
+    }
 
     return try {
         val root = DocumentFile.fromTreeUri(context, uri)
