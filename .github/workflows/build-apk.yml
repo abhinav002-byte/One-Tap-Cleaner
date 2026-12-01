@@ -31,3 +31,4 @@ jobs:
         with:
           name: OneTapCleaner-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          
